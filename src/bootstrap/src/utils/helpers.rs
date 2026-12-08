@@ -415,6 +415,89 @@ pub fn dir_is_empty(dir: &Path) -> bool {
     t!(std::fs::read_dir(dir), dir).next().is_none()
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub enum SymlinkMode {
+    /// Skip all symlinks, either for recursion or reporting as entries.
+    #[default]
+    Skip,
+    // Note: We originally had two extra options: `AlwaysReport` (report symlinks like files without
+    // traversing) and `FollowFully` which just followed the symlinks. However they were not used
+    // and were eliminated - but they are fairly easy to implement should they be needed.
+}
+
+/// Recursive iterator over all file entries in a directory (nesting down into further
+/// directories).
+///
+/// If any individual iterator fails, it is automatically popped from the stack (after an error is
+/// emitted to the iterator). If any individual DirEntry has issues with metadata access or other
+/// such thing, an error is emitted and it is skipped (but the overarching iterator remains).
+#[derive(Debug)]
+pub struct DirectoryFileIterator {
+    iter_stack: Vec<std::fs::ReadDir>,
+    symlink_mode: SymlinkMode,
+}
+
+impl DirectoryFileIterator {
+    /// Initate a recursive iteration through a directory specified by `base_directory`, mapping
+    /// over all the filepaths recursively.
+    ///
+    /// See [`SymlinkMode`] for information on how symlinks are handled.
+    ///
+    /// This will emit an error if the root path does not point to a directory.
+    pub fn new(base_directory: impl AsRef<Path>, symlink_mode: SymlinkMode) -> io::Result<Self> {
+        let top_level = fs::read_dir(base_directory)?;
+        Ok(DirectoryFileIterator { iter_stack: vec![top_level], symlink_mode })
+    }
+}
+
+impl Iterator for DirectoryFileIterator {
+    type Item = io::Result<(fs::DirEntry, PathBuf)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let mut deepest_directory = self.iter_stack.pop()?;
+            let nxt = deepest_directory.next();
+            if let Some(Err(e)) = nxt {
+                // Entry itself stopped working, emit an error and do not add it back.
+                break Some(Err(e));
+            } else if let Some(Ok(entry)) = nxt {
+                // We have successfully acquired enough information to know that the iter is all
+                // good, hence we push it back on.
+                self.iter_stack.push(deepest_directory);
+                let full_path = entry.path();
+                let metadata = match self.symlink_mode {
+                    // We need to detect symlinks on these paths, so we can just use the default
+                    // DirEntry::metadata
+                    SymlinkMode::Skip => entry.metadata(),
+                };
+                let metadata = match metadata {
+                    Ok(v) => v,
+                    Err(e) => {
+                        break Some(Err(e));
+                    }
+                };
+                if metadata.is_symlink() {
+                    match self.symlink_mode {
+                        SymlinkMode::Skip => {}
+                    }
+                } else if metadata.is_dir() {
+                    let inner_dir_iter = match fs::read_dir(&full_path) {
+                        Ok(v) => v,
+                        Err(e) => break Some(Err(e)),
+                    };
+                    self.iter_stack.push(inner_dir_iter);
+                } else if metadata.is_file() {
+                    break Some(Ok((entry, full_path)));
+                } else {
+                    // This is weird enough (entry that is not file/dir/symlink) that we
+                    // explicitly document the behaviour.
+                    continue;
+                }
+            }
+        }
+    }
+}
+
 /// Extract the beta revision from the full version string.
 ///
 /// The full version string looks like "a.b.c-beta.y". And we need to extract

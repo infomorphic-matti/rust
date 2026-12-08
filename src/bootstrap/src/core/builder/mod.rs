@@ -799,6 +799,7 @@ impl<'a> Builder<'a> {
                 tool::CargoClippy,
                 llvm::Llvm,
                 gcc::Gcc,
+                llvm::ClangRtBuiltins,
                 llvm::Sanitizers,
                 tool::Rustfmt,
                 tool::Cargofmt,

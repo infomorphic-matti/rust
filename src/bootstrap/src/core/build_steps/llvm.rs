@@ -8,10 +8,11 @@
 //! LLVM and compiler-rt are essentially just wired up to everything else to
 //! ensure that they're always in place if needed.
 
+use std::collections::HashMap;
 use std::env::consts::EXE_EXTENSION;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::{env, fs};
 
 use build_helper::git::PathFreshness;
@@ -1789,6 +1790,233 @@ impl CommandLineStep for Lld {
 
         t!(lld_stamp.write());
         out_dir
+    }
+}
+
+/// Build a libclang_rt.builtins-<target>.a library from LLVM for a given target.
+///
+/// While the typical configuration is to make a clang_rt per *instruction set* (and often it is
+/// referenced as `clang_rt.builtins.<isa>.a), this is easier to implement and provides flexibility in case of
+/// variations per-target either now or in future.
+///
+/// It should be noted that the `compiler-builtins` library (in
+/// `library/compiler-builtins/compiler-builtins/build.rs`) essentially reimplements the build
+/// system for compiler-rt in a way more suited for rust target specs - however I am unsure of how
+/// exactly to replicate that here (as it is in an almost entirely separate part of the repo). For
+/// now, we use the builtin cmake, even though it lacks things like checking if the target is
+/// llvm-like (rather than msvc or gcc), etc.
+///
+/// This build step is primarily intended to rapidly
+/// bootstrap libcs on new targets without having a whole separate llvm setup, though could also be
+/// used to more generically build a given libc.a (for static libc like MUSL and wasi-libc) directly.
+// NOTE: It's ambiguous on if this should go in llvm.rs or compile.rs - we put it in llvm.rs because
+// this is more about enabling the construction of a surrounding C toolchain when needed for certain
+// things, as opposed to the use by rustc directly (as the `compiler-rt` library in libstd's `core`
+// is)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClangRtBuiltins {
+    /// Targeted toolchain to emit the library in.
+    pub target_host: TargetSelection,
+    /// Specific target (inside the host-target chain) which the library is *for*..
+    pub target: TargetSelection,
+}
+
+#[expect(unused, reason = "In development")]
+#[derive(Clone, Debug)]
+pub struct ClangRtBuiltinsLibrary {
+    /// Targeted toolchain in which the library is present.
+    pub target_host: TargetSelection,
+    /// Specific target (inside the host-target chain) which the library is *for*
+    pub target: TargetSelection,
+    /// Path to the built runtime library (.a).
+    pub builtins_path: PathBuf,
+}
+
+impl CommandLineStep for ClangRtBuiltins {
+    type Output = Option<ClangRtBuiltinsLibrary>;
+
+    fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
+        run.alias("libclang_rt.builtins.a")
+    }
+
+    fn make_run(run: RunConfig<'_>) {
+        for host in &run.builder.hosts {
+            for target in &run.builder.targets {
+                run.builder.ensure(ClangRtBuiltins { target_host: *host, target: *target });
+            }
+        }
+    }
+
+    fn run(self, builder: &Builder<'_>) -> Self::Output {
+        builder.require_submodule("src/llvm-project", {
+            Some("Building variants of libclang_rt.builtins.a requires `compiler-rt` sources from LLVM.")
+        });
+        // Significant chunks of implementation taken from [`Sanitizers:run`], as this uses the same
+        // subdirectory and cmake build-system as that.
+
+        let compiler_rt_dir = builder.src.join("src/llvm-project/compiler-rt");
+        if !compiler_rt_dir.exists() {
+            return None;
+        }
+        // NOTE: we originally checked the cc_tool of the target, to see if it was "clang like",
+        // using the check in [`core::sanity::check`]. However, these compiler-rt files may be
+        // required to be built for unconventional targets for almost any reason, hence we
+        // explicitly allow compiling them here anyway.
+
+        // NOTE: it may end up being more suitable to place this in-toolchain (perhaps even in the
+        // place that a C compiler might expect it?).
+        let out_dir = builder.native_dir(self.target_host).join("libclang-rt.builtins");
+        // This is the directory we want to put these libraries in
+        let final_install_dir = out_dir.join("lib");
+        let final_output = ClangRtBuiltinsLibrary {
+            target_host: self.target_host,
+            target: self.target,
+            builtins_path: final_install_dir
+                .join(format!("libclang_rt.builtins-{}.a", self.target)),
+        };
+
+        if builder.config.dry_run() {
+            return Some(final_output);
+        }
+
+        // It may be possible here to run a fully standalone compiler-rt build; but this we know does work so we
+        // will stick with this for now unless doing llvm whole-project stuff interferes.
+        let llvm_host = builder.ensure(Llvm { target: builder.config.host_target });
+
+        // Cache the hash per-(host-target, target) pair
+        static STAMP_HASH_MEMOIZATION: OnceLock<
+            Mutex<HashMap<(TargetSelection, TargetSelection), String>>,
+        > = OnceLock::new();
+        let mut smart_stamp_cache = t!(STAMP_HASH_MEMOIZATION.get_or_init(Default::default).lock());
+        let smart_stamp_hash =
+            smart_stamp_cache.entry((self.target_host, self.target)).or_insert_with(|| {
+                generate_smart_stamp_hash(
+                    builder,
+                    &builder.config.src.join("src/llvm-project/compiler-rt"),
+                    &format!(
+                        "{};{};{}",
+                        builder.in_tree_llvm_info.sha().unwrap_or_default(),
+                        self.target_host,
+                        self.target,
+                    ),
+                )
+            });
+        t!(fs::create_dir_all(&out_dir));
+        let stamp = BuildStamp::new(&out_dir)
+            .with_prefix(&format!("libclang_rt.builtins-{}", self.target))
+            .add_stamp(smart_stamp_hash);
+
+        // Taken from the Sanitizers impl
+        if stamp.is_up_to_date() {
+            if stamp.stamp().is_empty() {
+                builder.info(&format!(
+                    "Rebuild {} by removing the file `{}`",
+                    final_output.builtins_path.display(),
+                    stamp.path().display()
+                ));
+            }
+
+            return Some(final_output);
+        }
+
+        let _guard = builder.msg_unstaged(
+            Kind::Build,
+            format_args!("libclang-rt.builtins in {}", self.target_host),
+            self.target,
+        );
+        t!(stamp.remove());
+        let _time = helpers::timeit(builder);
+
+        let mut cfg = cmake::Config::new(&compiler_rt_dir);
+        cfg.profile("Release");
+
+        // https://discourse.llvm.org/t/how-do-i-build-compiler-rt-and-others/86757/2 these below
+        // are based on the Sanitizer impl as well as this question and some further wrangling. By
+        // defualt the constructed build system continues to try to link with libc (in fact, the
+        // host libc) which is deeply counterproductive and crashes.
+        //
+        // A solution to the actual problem has been found: CMake was trying to test its compiler
+        // for a target that has no working sysroot, and this is precisely the situation we want to
+        // ease bootstrapping your way out of - it's testing mechanism involves libc, but we are
+        // building for targets that do not have properly configured libc:
+        // https://stackoverflow.com/questions/10599038/can-i-skip-cmake-compiler-tests-or-avoid-error-unrecognized-option-rdynamic
+        cfg.define("CMAKE_C_COMPILER_WORKS", "ON");
+        cfg.define("CMAKE_CXX_COMPILER_WORKS", "ON");
+
+        cfg.define("CMAKE_ASM_COMPILER_TARGET", self.target.triple);
+        cfg.define("CMAKE_C_COMPILER_TARGET", self.target.triple);
+
+        cfg.define("COMPILER_RT_BUILD_BUILTINS", "ON");
+        cfg.define("COMPILER_RT_BUILD_CRT", "OFF");
+        cfg.define("COMPILER_RT_BUILD_LIBFUZZER", "OFF");
+        cfg.define("COMPILER_RT_BUILD_PROFILE", "OFF");
+        cfg.define("COMPILER_RT_BUILD_SANITIZERS", "OFF");
+        cfg.define("COMPILER_RT_BUILD_XRAY", "OFF");
+        cfg.define("COMPILER_RT_DEFAULT_TARGET_ONLY", "ON");
+        cfg.define("COMPILER_RT_USE_LIBCXX", "OFF");
+        cfg.define("COMPILER_RT_BAREMETAL_BUILD", "ON");
+        cfg.define("LLVM_CONFIG_PATH", llvm_host.llvm_config());
+
+        let suppressed_compiler_flag_prefixes: &[&str] =
+            if self.target.contains("apple-darwin") { &["-mmacosx-version-min="] } else { &[] };
+
+        let mut ldflags = LdFlags::default();
+        ldflags.push_all("-nodefaultlibs");
+        configure_cmake(
+            builder,
+            self.target,
+            &mut cfg,
+            false,
+            ldflags,
+            CcFlags::default(),
+            suppressed_compiler_flag_prefixes,
+        );
+
+        cfg.out_dir(&out_dir);
+        cfg.build_target("builtins");
+        // This is just a replica of out_dir - useful if you did not set it manually (as in many
+        // crates where the OUT_DIR envvar is automatically used), but not needed for what we are
+        // doing here.
+        let _ = cfg.build();
+
+        // Needed for the final movement of the library into our "canonical form".
+        t!(fs::create_dir_all(&final_install_dir));
+
+        // Now we need to figure out where the library actually is, because it has an architecture-
+        // and OS/env dependent name, which is incredibly annoying. Unlike the nice thing in
+        // compiler-builtins (where the build.rs controls the final archive name), we have no good way to do
+        // that, and so we have to do, essentially, file pattern matching to find the binary.
+        //
+        // In future, it may also be desirable to maintain the original name but put it inside the
+        // target folder in the given "host" toolchain in some way (or perhaps in a final step of
+        // some kind).
+        let located_library_archive =
+            t!(t!(helpers::DirectoryFileIterator::new(out_dir.join("build"), helpers::SymlinkMode::Skip))
+                .map(|r| t!(r).1)
+                .find(|full_path_to_file| {
+                    // The files we are looking for have a stem, prefix, and extension.
+                    let Some(fstem) = full_path_to_file.file_stem().and_then(OsStr::to_str) else {
+                        return false;
+                    };
+
+                    let Some(fprefix) = full_path_to_file.file_prefix().and_then(OsStr::to_str)
+                    else {
+                        return false;
+                    };
+                    let Some(fextension) = full_path_to_file.extension().and_then(OsStr::to_str)
+                    else {
+                        return false;
+                    };
+
+                    fprefix == "libclang_rt"
+                        && fstem.starts_with("libclang_rt.builtins-")
+                        && fextension == "a"
+                }).ok_or_else(|| format!("Failure in process of building `libclang_rt.builtins-{{}}.a`. Expected build directory {} to contain build output, none found", out_dir.display())));
+
+        t!(helpers::move_file(located_library_archive, &final_output.builtins_path));
+        t!(stamp.write());
+
+        Some(final_output)
     }
 }
 
